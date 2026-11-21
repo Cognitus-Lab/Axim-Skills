@@ -2,17 +2,20 @@
 """
 mcp_server.py — CARLA plugin MCP bridge for Axim-Skills.
 
-The root Axim-Skills aggregator (mcp_server.py) only auto-launches Python MCP
-servers. CARLA's agentic-tools server is Node.js (Util/AgenticTools in the
-carla-simulator/carla repo), so this bridge:
+Self-contained design (works on a fresh clone with zero external setup):
 
-  * spawns the upstream Node server over stdio,
-  * proxies initialize / tools/list / tools/call / ping JSON-RPC frames to it,
-  * exposes the CARLA skill catalog as axim_carla_* tools so any MCP client can
-    discover and read the 69 vetted skills without a Node runtime of its own.
+  * carla_list_skills / carla_read_skill read from the VENDOR skill catalog
+    shipped inside this plugin (plugins/carla/skills/...), so they always work.
+  * The upstream CARLA Node agentic-tools server (Util/AgenticTools in a local
+    carla-simulator/carla checkout) is used ONLY for the live tools
+    (check_prerequisites/get_config/set_config) and only when such a checkout
+    is actually present. When it is not, those tools degrade to a clear
+    "install CARLA" message instead of hard-failing.
 
-Upstream CARLA server tools (proxied, namespaced with carla_):
-  list_skills, read_skill, check_prerequisites, get_config, set_config
+CARLA checkout location resolution (for the optional live tools):
+  1. $CARLA_SRC env var (absolute, or $HOME-relative) if set
+  2. a sibling 'carla-src' next to the axim-skills repo (this plugin's grandparent)
+  3. a sibling 'carla' next to the axim-skills repo
 """
 
 import json
@@ -23,61 +26,56 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-PLUGIN_ROOT = Path(__file__).resolve().parent
-# Default: plugins/carla -> plugins -> axim-skills, so carla-src is a SIBLING of
-# the axim-skills repo (one level above it). Users with a non-standard CARLA
-# location can override this with the CARLA_SRC env var (absolute or $HOME-relative).
-def _resolve_carla_src() -> Path:
+PLUGIN_ROOT = Path(__file__).resolve().parent          # plugins/carla
+REPO_ROOT = PLUGIN_ROOT.parent.parent.resolve()        # axim-skills
+
+# --- Vendored skill catalog (always available) -----------------------------
+VENDORED_SKILLS = PLUGIN_ROOT / "skills"
+
+# --- Optional live CARLA checkout ------------------------------------------
+def _resolve_carla_src() -> Optional[Path]:
     override = os.environ.get("CARLA_SRC", "").strip()
     if override:
         p = Path(override)
         if not p.is_absolute():
             p = Path.home() / override
         return p.resolve()
-    repo_root = PLUGIN_ROOT.parent.parent.parent.resolve()
-    return repo_root / "carla-src"
+    for cand in (REPO_ROOT.parent / "carla-src", REPO_ROOT.parent / "carla"):
+        if (cand / "Util" / "AgenticTools").exists():
+            return cand.resolve()
+    return None
 
 CARLA_SRC = _resolve_carla_src()
-AGENTIC_TOOLS = CARLA_SRC / "Util" / "AgenticTools"
-CARLA_SKILLS = CARLA_SRC / "Skills"
+AGENTIC_TOOLS = (CARLA_SRC / "Util" / "AgenticTools") if CARLA_SRC else None
 
 # Node may live outside the inherited PATH (e.g. Homebrew on Apple Silicon).
-# Probe common locations so the upstream server is found regardless of env.
 def _find_node() -> Optional[str]:
     found = shutil.which("node")
     if found:
         return found
-    for cand in (
-        "/opt/homebrew/bin/node",
-        "/usr/local/bin/node",
-        "/opt/local/bin/node",
-    ):
+    for cand in ("/opt/homebrew/bin/node", "/usr/local/bin/node", "/opt/local/bin/node"):
         if Path(cand).exists():
             return cand
     return None
 
 NODE_BIN = _find_node()
-# Ensure the upstream Node process can resolve its own runtime + deps.
 _NODE_DIR = str(Path(NODE_BIN).parent) if NODE_BIN else None
-UPSTREAM_CMD = [NODE_BIN, str(AGENTIC_TOOLS / "bin" / "carla-agentic-tools.js")] if NODE_BIN else None
-UPSTREAM_CWD = str(AGENTIC_TOOLS)
+UPSTREAM_CMD = (
+    [NODE_BIN, str(AGENTIC_TOOLS / "bin" / "carla-agentic-tools.js")]
+    if (NODE_BIN and AGENTIC_TOOLS) else None
+)
+UPSTREAM_CWD = str(AGENTIC_TOOLS) if AGENTIC_TOOLS else None
 UPSTREAM_ENV = {
     **os.environ,
     "PATH": (_NODE_DIR + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin")) if _NODE_DIR else os.environ.get("PATH", ""),
 }
 
 # Upstream Node server tool names -> bridged (namespaced) names.
-UPSTREAM_TOOLS = [
-    "list_skills",
-    "read_skill",
-    "check_prerequisites",
-    "get_config",
-    "set_config",
-]
+UPSTREAM_TOOLS = ["check_prerequisites", "get_config", "set_config"]
 
 
 def _node_available() -> bool:
-    return NODE_BIN is not None and AGENTIC_TOOLS.exists()
+    return NODE_BIN is not None and AGENTIC_TOOLS is not None and AGENTIC_TOOLS.exists()
 
 
 def _skill_summary(skill_md: Path) -> str:
@@ -93,10 +91,10 @@ def _skill_summary(skill_md: Path) -> str:
 
 
 def carla_list_skills() -> Dict[str, Any]:
-    if not CARLA_SKILLS.exists():
-        return {"ok": False, "error": f"CARLA skills dir not found at {CARLA_SKILLS}"}
+    if not (VENDORED_SKILLS and vendored_exists()):
+        return {"ok": False, "error": f"Vendored CARLA skills dir not found at {VENDORED_SKILLS}"}
     skills = []
-    for sub in sorted(CARLA_SKILLS.iterdir()):
+    for sub in sorted(VENDORED_SKILLS.iterdir()):
         if not sub.is_dir() or sub.name.startswith("."):
             continue
         for skill_md in sorted(sub.glob("*/SKILL.md")):
@@ -104,21 +102,23 @@ def carla_list_skills() -> Dict[str, Any]:
                 "name": skill_md.parent.name,
                 "subsystem": sub.name,
                 "summary": _skill_summary(skill_md) or skill_md.parent.name,
-                "path": str(skill_md),
             })
     return {"ok": True, "count": len(skills), "skills": skills}
 
 
+def vendored_exists() -> bool:
+    return bool(VENDORED_SKILLS) and Path(VENDORED_SKILLS).exists()
+
+
 def carla_read_skill(name: str) -> Dict[str, Any]:
-    if not CARLA_SKILLS.exists():
-        return {"ok": False, "error": f"CARLA skills dir not found at {CARLA_SKILLS}"}
-    matches = list(CARLA_SKILLS.glob(f"*/{name}/SKILL.md"))
+    if not (VENDORED_SKILLS and vendored_exists()):
+        return {"ok": False, "error": f"Vendored CARLA skills dir not found at {VENDORED_SKILLS}"}
+    matches = list(VENDORED_SKILLS.glob(f"*/{name}/SKILL.md"))
     if not matches:
-        # case-insensitive fallback
         low = name.lower()
-        matches = [m for m in CARLA_SKILLS.glob("*/SKILL.md") if m.parent.name.lower() == low]
+        matches = [m for m in Path(VENDORED_SKILLS).glob("*/SKILL.md") if m.parent.name.lower() == low]
     if not matches:
-        return {"ok": False, "error": f"CARLA skill '{name}' not found"}
+        return {"ok": False, "error": f"CARLA skill '{name}' not found in the vendored catalog"}
     skill_md = matches[0]
     return {
         "ok": True,
@@ -129,7 +129,7 @@ def carla_read_skill(name: str) -> Dict[str, Any]:
 
 
 class Upstream:
-    """Lazily-spawned proxy to the CARLA Node MCP server over stdio."""
+    """Lazily-spawned proxy to the CARLA Node MCP server over stdio (optional)."""
 
     def __init__(self) -> None:
         self._proc: Optional[subprocess.Popen] = None
@@ -163,7 +163,15 @@ class Upstream:
     def _roundtrip(self, method: str, params: Dict[str, Any]) -> Any:
         proc = self._ensure()
         if proc is None or proc.stdin is None or proc.stdout is None:
-            return {"ok": False, "error": "Node runtime or CARLA agentic-tools server unavailable"}
+            return {
+                "ok": False,
+                "error": (
+                    "Live CARLA tools require a local carla-simulator/carla checkout "
+                    "with Util/AgenticTools and a Node runtime. Set CARLA_SRC to your "
+                    "checkout path (or clone carla next to this repo) to enable them. "
+                    "The skill catalog (carla_list_skills/carla_read_skill) still works."
+                ),
+            }
         req_id = self._next_id()
         frame = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}
         try:
@@ -201,12 +209,12 @@ def build_tools() -> List[Dict[str, Any]]:
     tools: List[Dict[str, Any]] = [
         {
             "name": "carla_list_skills",
-            "description": "List all vetted CARLA skills across subsystems (python-api, ros2, scenic, leaderboard, scenario-runner, docs, setup, ue4/ue5/ue58).",
+            "description": "List all vetted CARLA skills across subsystems (python-api, ros2, scenic, leaderboard, scenario-runner, docs, setup, ue4/ue5/ue58). Reads the vendored catalog — works with no external setup.",
             "inputSchema": {"type": "object", "properties": {}, "required": []},
         },
         {
             "name": "carla_read_skill",
-            "description": "Read the full SKILL.md for a specific CARLA skill by name.",
+            "description": "Read the full SKILL.md for a specific CARLA skill by name from the vendored catalog.",
             "inputSchema": {
                 "type": "object",
                 "properties": {"skill_name": {"type": "string"}},
@@ -214,17 +222,12 @@ def build_tools() -> List[Dict[str, Any]]:
             },
         },
     ]
-    # Native tools win; skip any upstream tool that would collide with a name
-    # already registered above (e.g. carla_list_skills / carla_read_skill).
-    native_names = {t["name"] for t in tools}
+    # Live tools are only advertised when a real CARLA checkout is present.
     if UPSTREAM.available():
         for t in UPSTREAM_TOOLS:
-            name = f"carla_{t}"
-            if name in native_names:
-                continue
             tools.append({
-                "name": name,
-                "description": f"CARLA agentic tool: {t} (proxied to the upstream Node MCP server).",
+                "name": f"carla_{t}",
+                "description": f"CARLA live agentic tool: {t} (proxied to the local CARLA Node MCP server).",
                 "inputSchema": {"type": "object", "properties": {}, "required": []},
             })
     return tools
@@ -235,9 +238,19 @@ def handle_call(name: str, arguments: Dict[str, Any]) -> Any:
         return carla_list_skills()
     if name == "carla_read_skill":
         return carla_read_skill((arguments or {}).get("skill_name", ""))
-    # Everything else is proxied to the upstream Node server.
+    # Live tools: proxy to upstream when available, else a clear guidance message.
     if name.startswith("carla_"):
-        return UPSTREAM.call(name[len("carla_"):], arguments or {})
+        tool = name[len("carla_"):]
+        if UPSTREAM.available():
+            return UPSTREAM.call(tool, arguments or {})
+        return {
+            "ok": False,
+            "error": (
+                f"Live CARLA tool '{tool}' needs a local carla-simulator/carla checkout "
+                "(Util/AgenticTools) plus a Node runtime. Set CARLA_SRC to your checkout "
+                "path, or clone carla next to this repo. The skill catalog still works."
+            ),
+        }
     return {"ok": False, "error": f"Unknown tool: {name}"}
 
 
