@@ -1,0 +1,7 @@
+* [Home](Home)
+* [Skill Catalog](Skill-Catalog)
+* [Plugin Catalog](Plugin-Catalog)
+* [Installation and Usage](Installation-and-Usage)
+* [Create a Skill](Create-a-Skill)
+* [Create a Plugin](Create-a-Plugin)
+* [Architecture](Architecture)
