@@ -24,7 +24,7 @@ jobs:
         include:
           - language: swift
             build-mode: manual
-            os: macos-15
+            os: macos-15-intel
           - language: go
             build-mode: autobuild
             os: ubuntu-latest
